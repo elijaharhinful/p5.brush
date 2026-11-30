@@ -24,25 +24,25 @@ import {
   calcAngle,
   toDegrees,
   gaussian,
-  noise,
-  cos,
-  sin,
 } from "../core/utils.js";
 import { createColor, getAffineMatrix } from "../core/runtime.js";
 import { Position, isFieldReady } from "../core/flowfield.js";
 import { Polygon } from "../core/polygon.js";
-import { Plot } from "../core/plot.js";
+import { Plot, pathPoint } from "../core/plot.js";
 import { createTipSurface, loadImageTip } from "./runtime.js";
 
 // Internal module imports
 import { initStrokeComposite } from "./composite.js";
 import {
-  SUBSTEPS,
   isReady,
   invalidateTexEntry,
   snapshotMatrix,
   beginStroke,
-  queueSegment,
+  queuePiece,
+  PRESSURE_LINEAR,
+  PRESSURE_BUMP,
+  PRESSURE_CUSTOM,
+  TABLE_SAMPLES,
   discardStroke,
   setStrokeOverscan,
 } from "./gl_draw.js";
@@ -95,11 +95,6 @@ export function BrushSetState(state) {
 // =============================================================================
 
 /**
- * Adds a new brush with the specified parameters to the brush list.
- * @param {string} name - The unique name for the new brush.
- * @param {object} params - The parameters defining the brush behavior and appearance.
- */
-/**
  * Normalizes the pressure parameter to the internal { type, min_max, curve } format.
  * Accepts:
  *   [start, end]         — linear ramp between two pressure values
@@ -108,7 +103,7 @@ export function BrushSetState(state) {
  *   { mode: "gaussian", curve, min_max } — advanced built-in pressure profile
  *   { curve, min_max }   — legacy gaussian format, preserved for compatibility
  */
-export function normalizePressure(p) {
+function normalizePressure(p) {
   if (!p) return p;
   if (typeof p === "function")
     return {
@@ -163,6 +158,12 @@ export function normalizePressure(p) {
   }
 }
 
+/**
+ * Adds a new brush with the specified parameters to the brush list.
+ * @param {string} name - The unique name for the new brush.
+ * @param {object} params - The parameters defining the brush behavior and appearance.
+ * @returns {Promise|undefined} For image brushes, resolves once the tip has loaded.
+ */
 export function add(name, params) {
   if (params.spacing !== undefined && (!Number.isFinite(params.spacing) || params.spacing <= 0)) {
     throw new Error(`Brush "${name}" spacing must be finite and greater than zero.`);
@@ -184,9 +185,10 @@ export function add(name, params) {
     if (typeof params.tip !== "function") {
       throw new Error(`Brush "${name}" is type "custom" but is missing a tip function.`);
     }
-    // Rasterise the tip once into a 500×500 P2D buffer.
-    // Users draw in a 100×100 coordinate space (origin at centre);
-    // dark fills/strokes → high opacity, light/white → transparent.
+    // Rasterise the tip once, 5 texture px per unit, within ±50 units of the
+    // origin. Units are logical px at stroke weight 1, so the stamp is the
+    // drawing's size and the brush's weight is set from it.
+    // Dark fills/strokes → high opacity, light/white → transparent.
     const key = `custom::${name}`;
     invalidateTexEntry(key); // discard stale GPU texture if tip changed
     const g = createTipSurface(500, 500);
@@ -197,13 +199,30 @@ export function add(name, params) {
     g.translate(250, 250); // centre origin
     g.scale(5); // 100 user units → 500 px
     g.noStroke();
+    g.fill(0); // ink by default: the surface's own default fill is white, which draws nothing
     try {
       params.tip(g);
     } finally {
       g.pop();
     }
     T.imageToWhite(g); // dark → high alpha, RGB → white for tint
-    T.tips.set(key, g);
+    // Crop to the smallest square around the origin that holds the ink, so
+    // stamps are no larger than the tip (rotation turns it about the origin).
+    let reach = 0;
+    for (let y = 0; y < 500; y++) {
+      for (let x = 0; x < 500; x++) {
+        if (g.pixels[4 * (y * 500 + x) + 3] > 2) {
+          reach = Math.max(reach, Math.abs(x + 0.5 - 250), Math.abs(y + 0.5 - 250));
+        }
+      }
+    }
+    const half = Math.min(250, Math.ceil(reach + 1));
+    const tipImage = createTipSurface(2 * half, 2 * half);
+    tipImage.pixelDensity(1);
+    tipImage.drawingContext.setTransform(1, 0, 0, 1, 0, 0);
+    tipImage.drawingContext.drawImage(g.canvas, 250 - half, 250 - half, 2 * half, 2 * half, 0, 0, 2 * half, 2 * half);
+    params.weight = reach > 0 ? (2 * half) / 5 : 0;
+    T.tips.set(key, tipImage);
     params.tipKey = key;
     list.set(name, { param: params, colors: [], buffers: [] });
     return;
@@ -329,144 +348,107 @@ export function noClip() {
 }
 
 // ---------------------------------------------------------------------------
-// Drawing Variables and Functions
+// Drawing a Stroke
 // ---------------------------------------------------------------------------
+// A stroke is queued for the GPU as pieces of path (straight runs or arcs,
+// see Plot.pieces()) together with the brush's pressure model; the shaders
+// walk them step by step (gl_draw.js).
+
+// A flow field turns each step by where the last one landed, so a stroke in
+// a field is walked here into straight pieces of up to this many logical px
+// and fine steps.
+const FIELD_PIECE_LENGTH = 4;
+const FIELD_PIECE_STEPS = 40;
+
+// The stroke being drawn: its position (position space: user coords +
+// Cwidth/2, Cheight/2), length, plot (or null) and direction in degrees.
 let _position, _length, _plot, _dir;
-let _cachedPlotAngle = 0;
+// Per-stroke brush state, set by prepareStroke().
 const current = {};
 
+// Reused from stroke to stroke: a straight line's single piece, the end
+// cap's piece, and the pressure models handed to queuePiece().
+const newPiece = () => ({ x: 0, y: 0, heading: 0, turn: 0, start: 0, length: 0, pressure: 1, pressureSlope: 0 });
+const newPressure = (model) => ({
+  model, from: 0, to: 0, shape: [0, 0, 0, 0], length: 0,
+  table: null, min: 0, max: 0, minPositive: 0,
+});
+const LINE_PIECES = [newPiece()];
+const CAP_PIECE = newPiece();
+const STROKE_PRESSURE = newPressure(PRESSURE_BUMP);
+const CAP_PRESSURE = newPressure(PRESSURE_LINEAR);
+
 /**
- * Initializes the drawing state.
- * @param {number} x - Starting x-coordinate.
- * @param {number} y - Starting y-coordinate.
- * @param {number} length - Length of stroke.
- * @param {Plot|false} [plot=false] - Plot object for path-following strokes.
+ * Draws a stroke from (x, y): straight for `length` along `dir` (degrees),
+ * or along `plot` drawn at `scale`.
+ * @param {number} x
+ * @param {number} y
+ * @param {number} length - In the plot's units for a plot.
+ * @param {number} dir - Ignored for a plot.
+ * @param {Plot|null} plot
+ * @param {number} scale - The plot's; 1 for a straight stroke.
  */
-function initializeDrawingState(x, y, length, plot = false) {
-  if (![x, y, length].every(Number.isFinite) || length < 0) {
-    throw new Error("Stroke coordinates and length must be finite, with a non-negative length.");
+function drawStroke(x, y, length, dir, plot, scale) {
+  if (![x, y, length, dir].every(Number.isFinite) || length < 0) {
+    throw new Error("Stroke coordinates, direction and length must be finite, with a non-negative length.");
+  }
+  if (!Number.isFinite(scale) || scale <= 0) {
+    throw new Error("Plot scale must be finite and greater than zero.");
+  }
+  const stepSize = list.get(State.stroke.type)?.param.spacing ?? 1;
+  const totalSteps = Math.round((length * scale) / stepSize);
+  if (!Number.isFinite(stepSize) || stepSize <= 0 || !Number.isFinite(totalSteps) || totalSteps > 10_000_000) {
+    throw new Error("Stroke spacing must be positive and produce a bounded number of steps.");
   }
   snapshotMatrix();
   _position = new Position(x + Cwidth / 2, y + Cheight / 2);
   _length = length;
   _plot = plot;
-  if (_plot) _plot.calcIndex(0);
-}
-
-/**
- * Executes the drawing operation.
- * @param {number} angleScale - Angle (in degrees) or scaling factor.
- * @param {boolean} isPlot - True if plotting a shape.
- */
-function draw(angleScale, isPlot) {
-  if (!Number.isFinite(angleScale) || (isPlot && angleScale <= 0)) {
-    throw new Error("Stroke direction/scale must be finite, with a positive plot scale.");
-  }
-  const stepSize = list.get(State.stroke.type)?.param.spacing ?? 1;
-  const totalSteps = Math.round((_length * (isPlot ? angleScale : 1)) / stepSize);
-  if (!Number.isFinite(stepSize) || stepSize <= 0 || !Number.isFinite(totalSteps) || totalSteps > 10_000_000) {
-    throw new Error("Stroke spacing must be positive and produce a bounded number of steps.");
-  }
-  if (!isPlot) _dir = angleScale;
+  _dir = dir;
+  if (plot) plot.calcIndex(0);
   try {
-    saveState();
-    drawSegments(totalSteps, stepSize, isPlot, angleScale);
-    markerTip();
+    prepareStroke();
+    endCap();
+    queueStroke(totalSteps, stepSize, scale);
+    endCap();
   } catch (error) {
     discardStroke();
     throw error;
   }
 }
 
-// Longest path segment (logical px) drawn as a straight chord.
-const SEGMENT_LENGTH = 4;
-
 /**
- * Walks the path in segments of up to SEGMENT_LENGTH logical px (and at most
- * SUBSTEPS fine steps) and queues them for the GPU, which expands each
- * segment into the brush's dots or stamps. Pressure is evaluated at segment
- * ends and interpolated along each segment.
+ * Sets up the current brush for a new stroke: its random pressure shape and
+ * alpha, the GL state, and the batch it joins.
  */
-function drawSegments(totalSteps, stepSize, isPlot, angleScale) {
-  const steps = Math.max(1, Math.min(SUBSTEPS, Math.round(SEGMENT_LENGTH / stepSize)));
-  // Straight lines use their exact direction (not the 0.25° lookup table),
-  // so long lines end where they were asked to.
-  const stepX = isPlot ? 0 : stepSize * current.cos;
-  const stepY = isPlot ? 0 : -stepSize * current.sin;
-  let pressure = calculatePressure();
-  for (let i = 0; i < totalSteps; i += steps) {
-    const n = Math.min(steps, totalSteps - i);
-    const len = stepSize * n;
-    const x0 = _position.x, y0 = _position.y;
-    const natural = naturalAngle(isPlot ? _plot.angle(_position.plotted) : _dir);
-    let cs = current.cos, sn = current.sin;
-    if (isPlot) {
-      // Use the direction at the segment midpoint: start-of-segment
-      // directions drift off curves once segments are a few pixels long.
-      _cachedPlotAngle = _plot.angle(_position.plotted + len / angleScale / 2);
-      cs = cos(_cachedPlotAngle);
-      sn = sin(_cachedPlotAngle);
-      _position.plotTo(_plot, len, len, angleScale, _cachedPlotAngle);
-    } else if (!State.field.isActive) {
-      _position.x += stepX * n;
-      _position.y += stepY * n;
-      _position.plotted += len;
-    } else {
-      _position._moveToDegrees(angleScale, len, len);
-    }
-    const endPressure = calculatePressure();
-    queueSegment(x0, y0, _position.x, _position.y, cs, sn, pressure, endPressure, n, natural);
-    pressure = endPressure;
-  }
-}
-
-/**
- * Stamp rotation (radians) for "natural" image tips: the stroke direction
- * plus the flow-field angle at the current position.
- * @param {number} pathAngle - Plot angle or line direction, in degrees.
- */
-function naturalAngle(pathAngle) {
-  if (current.p.rotate !== "natural") return 0;
-  return (-pathAngle + _position.angle()) * (Math.PI / 180);
-}
-
-/**
- * Prepares the environment for a brush stroke.
- */
-function saveState() {
+function prepareStroke() {
   current.seed = rr() * 999999;
   const { param } = list.get(State.stroke.type) ?? {};
   if (!param) throw new Error(`Brush "${State.stroke.type}" is not registered.`);
   current.p = param;
 
-  // Set pressure values for the stroke
+  // The pressure's shape varies from stroke to stroke.
   const { pressure } = param;
   current.isCustomPressure = pressure.type === "custom";
-  current.a = !current.isCustomPressure ? rr(-1, 1) : 0;
-  current.b = !current.isCustomPressure ? rr(1, 1.5) : 0;
   if (!current.isCustomPressure) {
-    current.cp = rr(3, 3.5);
-    current.ct = 0;
-    current.cs = 1;
-    current.ck = 0;
+    // A bump peaking near the middle, steeper after the peak (bumpPressure()).
+    const shift = rr(-1, 1);
+    const narrowing = rr(1, 1.5);
+    current.exponent = 2 * rr(3, 3.5);
+    const width = 1 - pressure.curve[1] * narrowing;
+    current.peak = (0.5 + pressure.curve[0] * shift) * _length;
+    current.halfBefore = width * 1.2 * (_length / 2);
+    current.halfAfter = width * 0.8 * (_length / 2);
   } else {
+    // The brush's curve, offset, warped, stretched and tilted (curvePressure()).
     const variation = pressure.variation ?? DEFAULT_CUSTOM_PRESSURE_VARIATION;
-    current.cp = rr(-variation.offset, variation.offset);
-    current.ct = rr(-variation.warp, variation.warp);
-    current.cs = rr(1 - variation.scale, 1 + variation.scale);
-    current.ck = rr(-variation.tilt, variation.tilt);
+    current.offset = rr(-variation.offset, variation.offset);
+    current.warp = rr(-variation.warp, variation.warp);
+    current.stretch = rr(1 - variation.scale, 1 + variation.scale);
+    current.tilt = rr(-variation.tilt, variation.tilt);
   }
   [current.min, current.max] = pressure.min_max;
 
-  // Cache the exact stroke direction for stepping and direction-aware
-  // dispersion (non-plot strokes only)
-  if (!_plot) {
-    const rad = (_dir * Math.PI) / 180;
-    current.cos = Math.cos(rad);
-    current.sin = Math.sin(rad);
-  }
-
-  // Ensure GL is ready and blend state
   isReady();
   const switchingToBrush = Mix.isBrush !== true;
   Mix.isBrush = true;
@@ -483,38 +465,168 @@ function saveState() {
 
   const tipKey = param.type === "image" ? param.image.src : param.type === "custom" ? param.tipKey : null;
   beginStroke(current.seed, current.alpha, param, tipKey ? { key: tipKey, image: T.tips.get(tipKey) } : null);
-  setStrokeOverscan(getImageTipOverscan());
-
-  markerTip();
+  if (tipKey) setStrokeOverscan(getImageTipOverscan());
 }
 
 /**
- * Calculates the effective brush pressure.
- * @returns {number} The calculated pressure.
+ * Queues the stroke as pieces of path for the GPU to walk. Steps fall at 0,
+ * stepSize, … (totalSteps − 1) × stepSize along it; `scale` is the plot's.
+ * Leaves _position at the stroke's end.
  */
-function calculatePressure() {
-  const pressure = _plot
-    ? simPressure() * _plot.pressure(_position.plotted)
-    : simPressure();
-  if (!Number.isFinite(pressure)) {
-    throw new Error("Brush pressure must be finite.");
+function queueStroke(totalSteps, stepSize, scale) {
+  const length = totalSteps * stepSize;
+  let pieces = LINE_PIECES;
+  if (State.field.isActive) {
+    pieces = fieldPieces(totalSteps, stepSize, scale);
+  } else if (_plot) {
+    pieces = _plot.pieces(_position.x, _position.y, scale);
+  } else {
+    const line = LINE_PIECES[0];
+    line.x = _position.x;
+    line.y = _position.y;
+    line.heading = (_dir * Math.PI) / 180;
+    line.length = length;
   }
+  if (pieces.length === 0) return;
+  const pressure = pressureModel(scale, totalSteps, stepSize);
+  // Each piece takes the steps that fall on it, the last any past the end.
+  const stepAt = (distance) => Math.ceil(distance / stepSize - 1e-6);
+  for (let i = 0; i < pieces.length; i++) {
+    const piece = pieces[i];
+    const first = stepAt(piece.start);
+    const end = i === pieces.length - 1 ? totalSteps : Math.min(totalSteps, stepAt(piece.start + piece.length));
+    queuePiece(piece, first, end - first, stepSize, pressure);
+  }
+  const last = pieces[pieces.length - 1];
+  [_position.x, _position.y] = pathPoint(last, length - last.start);
+  _position.plotted = length / scale;
+}
+
+/** Walks the stroke through the flow field into straight pieces. */
+function fieldPieces(totalSteps, stepSize, scale) {
+  const steps = Math.max(1, Math.min(FIELD_PIECE_STEPS, Math.round(FIELD_PIECE_LENGTH / stepSize)));
+  const plotPressure = () => (_plot ? _plot.pressure(_position.plotted) : 1);
+  const pieces = [];
+  let pressure = plotPressure();
+  for (let i = 0; i < totalSteps; i += steps) {
+    const length = stepSize * Math.min(steps, totalSteps - i);
+    const x = _position.x, y = _position.y;
+    if (_plot) {
+      const angle = _plot.angle(_position.plotted + length / scale / 2);
+      _position.plotTo(_plot, length, length, scale, angle);
+    } else {
+      _position._moveToDegrees(_dir, length, length);
+    }
+    const endPressure = plotPressure();
+    pieces.push({
+      x,
+      y,
+      heading: Math.atan2(y - _position.y, _position.x - x),
+      turn: 0,
+      start: i * stepSize,
+      length,
+      pressure,
+      pressureSlope: (endPressure - pressure) / length,
+    });
+    pressure = endPressure;
+  }
+  return pieces;
+}
+
+// ---------------------------------------------------------------------------
+// Pressure
+// ---------------------------------------------------------------------------
+
+/**
+ * The stroke's pressure model for the GPU (pressure.glsl), in position-space
+ * distances, and its range along the stroke.
+ */
+function pressureModel(scale, totalSteps, stepSize) {
+  const pressure = STROKE_PRESSURE;
+  const shape = pressure.shape;
+  pressure.from = current.min;
+  pressure.to = current.max;
+  pressure.length = _length * scale;
+  if (current.isCustomPressure) {
+    pressure.model = PRESSURE_CUSTOM;
+    shape[0] = current.warp;
+    shape[1] = current.stretch;
+    shape[2] = current.offset;
+    shape[3] = current.tilt;
+    pressure.table = current.p.pressure.table ??= sampleCurve(current.p.pressure.curve);
+  } else {
+    pressure.model = PRESSURE_BUMP;
+    shape[0] = current.peak * scale;
+    shape[1] = current.halfBefore * scale;
+    shape[2] = current.halfAfter * scale;
+    shape[3] = current.exponent;
+    pressure.table = null;
+  }
+  setPressureRange(pressure, ((totalSteps - 1) * stepSize) / scale);
   return pressure;
 }
 
+/** A custom pressure curve sampled for the GPU, at t = 0 … 1. */
+function sampleCurve(curve) {
+  const table = new Float32Array(TABLE_SAMPLES);
+  for (let i = 0; i < TABLE_SAMPLES; i++) table[i] = curve(i / (TABLE_SAMPLES - 1));
+  return table;
+}
+
 /**
- * Simulates brush pressure based on stroke parameters.
- * @returns {number} Simulated pressure value.
+ * Sets the pressure's min, max and lowest positive value up to the last step,
+ * at `last` in the plot's units. The bump's extremes lie at its ends and
+ * peak; a custom curve is sampled.
  */
-function simPressure() {
-  if (!current.isCustomPressure) return gauss();
-  const t = _position.plotted / _length;
+function setPressureRange(pressure, last) {
+  let min = Infinity, max = -Infinity, minPositive = Infinity;
+  const include = (p) => {
+    if (p < min) min = p;
+    if (p > max) max = p;
+    if (p > 0 && p < minPositive) minPositive = p;
+  };
+  if (current.isCustomPressure) {
+    for (let i = 0; i <= 32; i++) include(brushPressure((last * i) / 32));
+  } else {
+    include(brushPressure(0));
+    include(brushPressure(last));
+    if (current.peak > 0 && current.peak < last) include(brushPressure(current.peak));
+  }
+  if (_plot) {
+    let plotMin = Infinity, plotMax = -Infinity, plotMinPositive = Infinity;
+    for (const p of _plot.pres) {
+      if (p < plotMin) plotMin = p;
+      if (p > plotMax) plotMax = p;
+      if (p > 0 && p < plotMinPositive) plotMinPositive = p;
+    }
+    min *= plotMin;
+    max *= plotMax;
+    minPositive *= plotMinPositive;
+  }
+  if (!Number.isFinite(min) || !Number.isFinite(max)) {
+    throw new Error("Brush pressure must be finite.");
+  }
+  pressure.min = min;
+  pressure.max = max;
+  pressure.minPositive = minPositive;
+}
+
+/**
+ * The brush's own pressure at distance `at` along the stroke (without the
+ * plot's). pressure.glsl mirrors it on the GPU.
+ * @param {number} at
+ * @returns {number}
+ */
+function brushPressure(at) {
+  return current.isCustomPressure ? curvePressure(at) : bumpPressure(at);
+}
+
+/** The brush's custom curve, varied for this stroke and mapped to its range. */
+function curvePressure(at) {
+  const t = at / _length;
+  const x = Math.max(0, Math.min(1, 0.5 + (t - 0.5 + current.warp) * current.stretch));
   return map(
-    current.p.pressure.curve(
-      Math.max(0, Math.min(1, 0.5 + (t - 0.5 + current.ct) * current.cs)),
-    ) +
-      current.cp +
-      current.ck * (t - 0.5),
+    current.p.pressure.curve(x) + current.offset + current.tilt * (t - 0.5),
     0,
     1,
     current.min,
@@ -524,32 +636,18 @@ function simPressure() {
 }
 
 /**
- * Generates a Gaussian-based pressure value.
- * @param {number} [a] - Center parameter.
- * @param {number} [b] - Width parameter.
- * @param {number} [c] - Shape parameter.
- * @param {number} [min] - Minimum pressure.
- * @param {number} [max] - Maximum pressure.
- * @returns {number} Gaussian pressure value.
+ * The default pressure: a bump peaking at current.peak, steeper after the
+ * peak than before it, mapped to the brush's range.
  */
-function gauss(
-  a = 0.5 + current.p.pressure.curve[0] * current.a,
-  b = 1 - current.p.pressure.curve[1] * current.b,
-  c = current.cp,
-  min = current.min,
-  max = current.max,
-) {
-  const peakPos = a * _length;
-  const halfWidth =
-    (_position.plotted < peakPos ? b * 1.2 : b * 0.8) * (_length / 2);
+function bumpPressure(at) {
+  const d = at - current.peak;
+  const halfWidth = at < current.peak ? current.halfBefore : current.halfAfter;
   return map(
-    1 /
-      (1 +
-        Math.pow(Math.abs((_position.plotted - peakPos) / halfWidth), 2 * c)),
+    1 / (1 + Math.pow(Math.abs(d / halfWidth), current.exponent)),
     0,
     1,
-    min,
-    max,
+    current.min,
+    current.max,
   );
 }
 
@@ -558,7 +656,8 @@ function gauss(
  * @returns {number} The calculated opacity.
  */
 function calculateAlpha() {
-  return ["default", "spray"].includes(current.p.type)
+  const type = current.p.type;
+  return type === "default" || type === "spray"
     ? current.p.opacity
     : current.p.opacity / Math.min(State.stroke.weight, 1.3);
 }
@@ -575,36 +674,45 @@ function getImageTipOverscan() {
 }
 
 // ---------------------------------------------------------------------------
-// Brush Tips
+// End Caps
 // ---------------------------------------------------------------------------
 
 /**
- * Draws the blended end cap for marker and image/custom brushes: a short
- * burst of stamps at the current position. A marker's nib rests there and
- * soaks a round spot a little wider than the line: 9 dots from 0.85 to 1.15
- * of the tip pressure at 8× alpha. Image tips ramp from 0.1 to 0.4 (4 stamps
- * at 2× alpha).
+ * Draws the blended end cap of marker and image/custom brushes (unless the
+ * brush sets markerTip: false): a short burst of stamps at the current
+ * position. A marker's nib rests there and soaks a round spot a little wider
+ * than the line: 9 dots from 0.85 to 1.15 of the tip pressure at 8× alpha.
+ * Image tips ramp from 0.1 to 0.4 (4 stamps at 2× alpha).
  */
-function markerTip() {
+function endCap() {
   if (current.p.markerTip === false) return;
   const isMarker = current.p.type === "marker";
   if (!isMarker && current.p.type !== "custom" && current.p.type !== "image") return;
-  const pressure = calculatePressure();
+  const at = _position.plotted;
+  const p = brushPressure(at) * (_plot ? _plot.pressure(at) : 1);
+  if (!Number.isFinite(p)) throw new Error("Brush pressure must be finite.");
   const count = isMarker ? 9 : 4;
-  const angle = naturalAngle(_plot ? _plot.angle(_position.plotted) : _dir);
-  queueSegment(
-    _position.x, _position.y, _position.x, _position.y,
-    current.cos ?? 1, current.sin ?? 0,
-    isMarker ? pressure * 0.85 : pressure * 0.1,
-    isMarker ? pressure * 1.15 : pressure * 0.1 * (count + 1),
-    count,
-    angle, isMarker ? 8 : 2,
-  );
+  // A zero-length piece whose steps ramp in pressure.
+  CAP_PIECE.x = _position.x;
+  CAP_PIECE.y = _position.y;
+  CAP_PIECE.heading = ((_plot ? _plot.angle(at) : _dir) * Math.PI) / 180;
+  const ramp = CAP_PRESSURE;
+  ramp.from = ramp.min = ramp.minPositive = isMarker ? p * 0.85 : p * 0.1;
+  ramp.to = ramp.max = isMarker ? p * 1.15 : p * 0.1 * (count + 1);
+  queuePiece(CAP_PIECE, 0, count, 0, ramp, isMarker ? 8 : 2);
 }
 
 // ---------------------------------------------------------------------------
 // Basic Drawing Operations
 // ---------------------------------------------------------------------------
+
+function requireStroke() {
+  if (!State.stroke.isActive || !State.stroke.color) {
+    throw new Error(
+      "No brush or color set. Call brush.set('brushName', color) before drawing.",
+    );
+  }
+}
 
 /**
  * Draws a line using the current brush.
@@ -614,17 +722,11 @@ function markerTip() {
  * @param {number} y2 - End y-coordinate.
  */
 export function line(x1, y1, x2, y2) {
-  if (!State.stroke.isActive || !State.stroke.color) {
-    throw new Error(
-      "No brush or color set. Call brush.set('brushName', color) before drawing.",
-    );
-  }
+  requireStroke();
   isFieldReady();
-  let d = dist(x1, y1, x2, y2);
+  const d = dist(x1, y1, x2, y2);
   if (d == 0) return;
-  initializeDrawingState(x1, y1, d);
-  let angle = calcAngle(x1, y1, x2, y2);
-  draw(angle, false);
+  drawStroke(x1, y1, d, calcAngle(x1, y1, x2, y2), null, 1);
 }
 
 /**
@@ -635,27 +737,9 @@ export function line(x1, y1, x2, y2) {
  * @param {number} dir - Direction, interpreted using the current runtime angle units.
  */
 export function flowLine(x, y, length, dir) {
-  if (!State.stroke.isActive || !State.stroke.color) {
-    throw new Error(
-      "No brush or color set. Call brush.set('brushName', color) before drawing.",
-    );
-  }
+  requireStroke();
   isFieldReady();
-  initializeDrawingState(x, y, length);
-  draw(toDegrees(dir), false);
-}
-
-/**
- * Draws a predefined plot.
- * @param {object} p - Shape object representing the plot.
- * @param {number} x - Starting x-coordinate.
- * @param {number} y - Starting y-coordinate.
- * @param {number} scale - Scale factor.
- */
-function plot(p, x, y, scale) {
-  isFieldReady();
-  initializeDrawingState(x, y, p.length, p);
-  draw(scale, true);
+  drawStroke(x, y, length, toDegrees(dir), null, 1);
 }
 
 // ---------------------------------------------------------------------------
@@ -820,7 +904,8 @@ Polygon.prototype.draw = function (_brush = false, _color, _weight) {
 Plot.prototype.draw = function (x, y, scale) {
   if (BrushState().isActive) {
     if (this.origin) ((x = this.origin[0]), (y = this.origin[1]), (scale = 1));
-    plot(this, x, y, scale);
+    isFieldReady();
+    drawStroke(x, y, this.length, 0, this, scale);
   }
   return this;
 };
