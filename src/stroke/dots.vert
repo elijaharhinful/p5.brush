@@ -1,21 +1,24 @@
 #version 300 es
 
-// Expands queued path segments into brush dots (default, spray and marker
-// brushes). One vertex per segment; instances enumerate the segment's fine
-// steps (and, for spray, the dots within each step):
-//   instance = step * u_perStep + dot
+// Expands stroke records into brush dots (default, spray and marker
+// brushes). One instance per record; its vertices are the fine steps (and
+// for spray the dots in each step), drawn in a scattered order:
+//   vertex = dot * u_groupSteps + slot,  step = slot * u_stride mod u_groupSteps
 //
 // Each step reproduces the brush's tip model: a grain test and gaussian
 // vibration for default brushes, a cloud of dots for spray, and a single
-// jittered dot for markers. Randomness is a hash of (stroke seed, segment,
-// step, dot), so output does not depend on how strokes are batched.
+// jittered dot for markers. Randomness is a hash of (stroke seed, step, dot),
+// so output does not depend on how strokes are batched.
 
-in vec2 a_start;     // segment start, position space (logical px)
-in vec2 a_end;       // segment end, after a_info.x steps
-in vec2 a_dir;       // (cos, sin) of the travel direction, for dispersion
-in vec2 a_pressure;  // pressure at segment start and end
-in vec4 a_info;      // (step count, stroke alpha 0..255, segment index, unused)
-in uint a_seed;      // per-stroke seed
+// The record, in position space (layout in gl_draw.js).
+in vec4 a_path;
+in vec4 a_steps;
+in vec4 a_press;
+in vec4 a_shape;
+in vec4 a_plot;
+in vec4 a_misc;
+in uint a_seed;
+in vec4 a_brush;
 
 uniform mat4 u_matrix;
 uniform vec4 u_affine;     // ma, mb, mc, md
@@ -24,10 +27,11 @@ uniform vec2 u_half;       // Cwidth / 2, Cheight / 2
 uniform float u_sizeScale; // density * transform scale
 uniform float u_density;
 uniform int u_type;        // 0 default, 1 spray, 2 marker
-uniform int u_perStep;     // instances per step (spray dot capacity, else 1)
-uniform vec4 u_brush;      // weight, scatter, sharpness, grain
-uniform float u_strokeWeight;
+uniform int u_perStep;     // dots per step (spray dot capacity, else 1)
+uniform int u_groupSteps;
+uniform int u_stride;
 uniform vec3 u_nib;        // markers: flat nib (cos, sin of its angle, thickness); thickness 1 is round
+uniform sampler2D u_pressureTable; // custom pressure curves (pressure.glsl)
 
 out float v_alpha;
 out float v_rest;    // 1 for a marker's resting nib (its zero-length end caps)
@@ -60,18 +64,27 @@ void cull() {
     v_seed = 0u;
 }
 
-void main() {
-    int step = gl_InstanceID / u_perStep;
-    int dot = gl_InstanceID - step * u_perStep;
-    float count = a_info.x;
-    float t = float(step) / count;
-    float p = mix(a_pressure.x, a_pressure.y, t);
-    if (float(step) >= count || p <= 0.0) { cull(); return; }
+#pragma glslify: pathAt = require(./path.glsl)
+#pragma glslify: strokePressure = require(./pressure.glsl)
 
-    float weight = u_brush.x, scatter = u_brush.y, sharpness = u_brush.z, grain = u_brush.w;
-    float sw = u_strokeWeight;
-    float alpha = a_info.y;
-    uint s = pcg(a_seed ^ pcg(uint(a_info.z) * 64u + uint(step)));
+void main() {
+    int slot = gl_VertexID % u_groupSteps;
+    int dot = gl_VertexID / u_groupSteps;
+    int step = slot * u_stride % u_groupSteps;
+    float j = float(step);
+    float count = a_steps.z;
+    if (j >= count) { cull(); return; }
+    float along = a_steps.x + j * a_steps.y;
+    float fromStart = a_steps.w + j * a_steps.y;
+    float p = strokePressure(a_press, a_shape, a_plot, j, count, fromStart, along, u_pressureTable);
+    if (p <= 0.0) { cull(); return; }
+    vec2 dir;
+    vec2 point = pathAt(a_path, a_misc.y, along, dir);
+
+    float weight = a_brush.x, scatter = a_brush.y, sharpness = a_brush.z, grain = a_brush.w;
+    float sw = a_misc.w;
+    float alpha = a_plot.w;
+    uint s = pcg(a_seed ^ pcg(uint(a_misc.x) + uint(step)));
     vec2 offset;
     float diameter;
 
@@ -103,14 +116,14 @@ void main() {
         if (rand(s) >= grain * p) { cull(); return; }
         float vibration = sw * scatter * (sharpness + (1.0 - sharpness) * gauss(s) / p);
         float perp = vibration * (rand(s) * 2.0 - 1.0);
-        float along = 0.3 * vibration * (rand(s) * 2.0 - 1.0);
-        offset = vec2(perp * a_dir.y + along * a_dir.x, perp * a_dir.x - along * a_dir.y);
+        float lengthwise = 0.3 * vibration * (rand(s) * 2.0 - 1.0);
+        offset = vec2(perp * dir.y + lengthwise * dir.x, perp * dir.x - lengthwise * dir.y);
         diameter = p * p * weight * (0.85 + 0.3 * rand(s)) * sw;
         alpha *= max(0.9, p) * (0.75 + 0.35 * rand(s));
     }
     if (diameter <= 0.0) { cull(); return; }
 
-    vec2 local = mix(a_start, a_end, t) + offset - u_half;
+    vec2 local = point + offset - u_half;
     vec2 screen = vec2(
         u_affine.x * local.x + u_affine.z * local.y,
         u_affine.y * local.x + u_affine.w * local.y
@@ -122,11 +135,15 @@ void main() {
     // so the ink per logical area does not depend on pixel density.
     float footprint = max(u_sizeScale * diameter, 0.5 * u_density);
     float raster = max(footprint, 1.0);
+    float coverage = (footprint * footprint) / (raster * raster);
+    // Spray draws every sub-pixel dot as a full-opacity pixel, as in 2.x:
+    // its grain is crisp specks, so it is denser at density 1 than at 2.
+    if (u_type == 1) coverage = 1.0;
     gl_Position = u_matrix * vec4(screen, 0.0, 1.0);
     gl_PointSize = raster;
-    v_alpha = alpha / 255.0 * (footprint * footprint) / (raster * raster);
-    v_rest = (u_type == 2 && a_start == a_end) ? 1.0 : 0.0;
+    v_alpha = alpha / 255.0 * coverage;
+    v_rest = (u_type == 2 && a_steps.y == 0.0) ? 1.0 : 0.0;
     v_seed = pcg(s ^ 0x9e3779b9u);
-    vec2 travel = vec2(a_dir.x, -a_dir.y);
+    vec2 travel = vec2(dir.x, -dir.y);
     v_dir = normalize(travel + 1e-6);
 }
