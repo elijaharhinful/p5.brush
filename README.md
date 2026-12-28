@@ -520,7 +520,7 @@ This section covers choosing brushes, adding your own brushes, and clipping wher
     ```
     **Image brushes only**: `brush.add()` returns a Promise when `type` is `"image"` — you must `await` it so the image finishes loading before you start drawing. For this to work, your `setup()` function must be declared `async`. For all other brush types, no `await` is needed.
 
-    **Custom tip brushes**: The `tip` function receives `_m`, a `p5.Graphics` buffer. You draw inside it using normal p5 commands. The coordinate space is **100×100 units with the origin at the centre**, so shapes are drawn around `(0, 0)` and edges fall around ±50 units. The library converts the result to a mask: **dark fills become opaque, light or white becomes transparent** — so you define the shape in dark tones, and the color from `brush.set()` or `brush.stroke()` is applied at render time. Any p5 drawing command works: `rect`, `circle`, `ellipse`, `line`, `triangle`, `beginShape`/`vertex`/`endShape`, `push`/`pop`, `translate`, `rotate`, `scale`, and so on.
+    **Custom tip brushes**: The `tip` function receives `_m`, a `p5.Graphics` buffer. You draw inside it using normal p5 commands. Units are **pixels at stroke weight 1, with the origin at the centre**: shapes are drawn around `(0, 0)` and must stay within ±50. The tip's drawing is the brush's size (its `weight` is ignored), scaled by the stroke weight and pressure. The library converts the result to a mask: **dark fills become opaque, light or white becomes transparent** — so you define the shape in dark tones, and the color from `brush.set()` or `brush.stroke()` is applied at render time. Any p5 drawing command works: `rect`, `circle`, `ellipse`, `line`, `triangle`, `beginShape`/`vertex`/`endShape`, `push`/`pop`, `translate`, `rotate`, `scale`, and so on.
     ```javascript
     brush.add("diamond", {
         type: "custom",
@@ -833,10 +833,12 @@ These functions control hatching and massing inside shapes, using repeated lines
 ---
 In essence, the hatching system activates hatches for subsequent shapes, similarly to stroke and fill operations. However, you can also directly hatch multiple objects at once, including their intersections, as described below.
 
-- `brush.hatchArray(polygons)`
-  - **Description**: Creates a hatching pattern across specified polygons. This function applies the set hatching parameters to a single polygon or an array of polygons.
+- `brush.hatchArray(polygons, options)`
+  - **Description**: Creates a hatching pattern across specified polygons. This function applies the set hatching parameters to a single polygon or an array of polygons, hatched as one gesture with lines aligned across all of them.
   - **Parameters**:
-    - `polygons` (Array|Object): The polygon(s) to apply the hatching. Can be a single polygon object or an array of polygon objects.
+    - `polygons` (Array|Object): The polygon(s) to apply the hatching. Can be a single polygon object, or an array of polygon objects or plain arrays of `[x, y]` points (cheaper for many shapes).
+    - `options` (Object, optional):
+      - `rule` (String): How overlapping polygons combine. `"evenodd"` (default) leaves every overlap unhatched, so nested polygons make holes. `"nonzero"` hatches overlaps too; a polygon whose points run the opposite way still cuts a hole.
   - **Note**: This is not the main, but an alternative way of applying hatches. Read above.
   - **Usage**:
     ```javascript
@@ -858,10 +860,11 @@ In essence, the hatching system activates hatches for subsequent shapes, similar
 
 ---
 
-- `brush.massArray(polygons)`
+- `brush.massArray(polygons, options)`
   - **Description**: Applies the current `mass()` state to a single `brush.Polygon` or an array of `brush.Polygon` objects as one combined multi-layer gesture. The array is treated as combined layers: the first polygon defines the outer boundary, additional polygons act as holes or inner layers via even-odd logic.
   - **Parameters**:
     - `polygons` (Array|Object): A single `brush.Polygon` or an array of `brush.Polygon` objects to mass.
+    - `options` (Object, optional): `rule`, `"evenodd"` (default) or `"nonzero"`, as in `hatchArray()`.
   - **Note**: Like `hatchArray()`, this is an alternative to letting shapes pick up mass state automatically — use it when you need to treat multiple polygons as a single gesture.
   - **Usage**:
     ```javascript
